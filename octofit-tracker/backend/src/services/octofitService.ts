@@ -5,6 +5,10 @@ function badRequest(message: string) {
   return Object.assign(new Error(message), { status: 400 });
 }
 
+function escapeRegex(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function validObjectId(value: unknown): value is string {
   return typeof value === 'string' && mongoose.isValidObjectId(value);
 }
@@ -83,11 +87,51 @@ export async function createTeam(_input: unknown) {
 }
 
 export async function getLeaderboard() {
-  return [];
+  const totals = await Activity.aggregate([
+    { $group: { _id: '$team', totalPoints: { $sum: '$points' } } },
+  ]);
+  const teams = await Team.find({
+    _id: { $in: totals.map((entry) => entry._id) },
+  }).lean();
+  const teamNames = new Map(teams.map((team) => [team._id.toString(), team.name]));
+
+  return totals
+    .map((entry) => ({
+      teamName: teamNames.get(entry._id.toString()) ?? 'Unknown team',
+      totalPoints: entry.totalPoints,
+    }))
+    .sort((a, b) => b.totalPoints - a.totalPoints || a.teamName.localeCompare(b.teamName))
+    .map((entry, index) => ({ ...entry, rank: index + 1 }));
 }
 
 export async function suggestWorkouts(_userEmail: string) {
-  return Workout.find().limit(1).lean();
+  const email = _userEmail.trim().toLowerCase();
+  const user = await User.findOne({ email }).lean();
+  if (!user) {
+    throw Object.assign(new Error('User not found'), { status: 404 });
+  }
+
+  const recentActivity = await Activity.findOne({ user: user._id })
+    .sort({ occurredAt: -1 })
+    .lean();
+  const focus = recentActivity?.type === 'run'
+    ? 'endurance'
+    : recentActivity?.type
+      ? String(recentActivity.type)
+      : user.fitnessGoal;
+
+  const workout = await Workout.findOne({
+    focus: { $regex: `^${escapeRegex(String(focus))}$`, $options: 'i' },
+  }).lean();
+  if (!workout) {
+    return [];
+  }
+
+  const reason = recentActivity
+    ? `Matches your recent ${recentActivity.type} activity and ${String(focus)} goal`
+    : `Matches your ${String(focus)} fitness goal`;
+
+  return [{ ...workout, reason }];
 }
 
 export { User };
